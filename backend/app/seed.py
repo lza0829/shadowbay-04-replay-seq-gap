@@ -52,7 +52,8 @@ CREATE TABLE IF NOT EXISTS 指令廊 (
   凭证指纹 TEXT NOT NULL DEFAULT '',
   下发时 TEXT NOT NULL,
   闭环时 TEXT NOT NULL DEFAULT '',
-  说明 TEXT NOT NULL DEFAULT ''
+  说明 TEXT NOT NULL DEFAULT '',
+  序 INTEGER
 );
 CREATE TABLE IF NOT EXISTS 补投条 (
   条号 TEXT PRIMARY KEY,
@@ -75,6 +76,33 @@ CREATE TABLE IF NOT EXISTS 空桩 (
   名 TEXT PRIMARY KEY,
   状态 TEXT NOT NULL DEFAULT '空桩'
 );
+CREATE TABLE IF NOT EXISTS 序水位 (
+  设备键 TEXT PRIMARY KEY,
+  下一序 INTEGER NOT NULL DEFAULT 1,
+  口径 TEXT NOT NULL DEFAULT '阻塞',
+  阻塞态 TEXT NOT NULL DEFAULT '畅通',
+  更新时 TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS 缺口账 (
+  缺口号 TEXT PRIMARY KEY,
+  设备键 TEXT NOT NULL,
+  序 INTEGER NOT NULL,
+  令号 TEXT NOT NULL DEFAULT '',
+  来源 TEXT NOT NULL DEFAULT '检测',
+  状态 TEXT NOT NULL DEFAULT '未处置',
+  口径 TEXT NOT NULL DEFAULT '阻塞',
+  发现时 TEXT NOT NULL,
+  处置时 TEXT NOT NULL DEFAULT '',
+  详情 TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS 缺口账_设备_序 ON 缺口账(设备键, 序);
+"""
+
+# 唯一序约束在老库补完 指令廊.序 列之后再建，避免 ALTER 前引用不存在的列。
+补索引 = """
+CREATE UNIQUE INDEX IF NOT EXISTS 补投条_设备_序_唯一 ON 补投条(设备键, 序);
+CREATE UNIQUE INDEX IF NOT EXISTS 指令廊_设备_序_唯一
+  ON 指令廊(设备键, 序) WHERE 序 IS NOT NULL;
 """
 
 
@@ -82,9 +110,23 @@ def 现在() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def 初始化库() -> None:
+def 确保结构() -> None:
+    """幂等建表/迁移；导入 app.main 或路由时即可用，不依赖 startup 事件。"""
     c = 连接()
-    c.executescript(建表)
+    try:
+        c.executescript(建表)
+        列 = [r[1] for r in c.execute("PRAGMA table_info(指令廊)").fetchall()]
+        if "序" not in 列:
+            c.execute("ALTER TABLE 指令廊 ADD COLUMN 序 INTEGER")
+        c.executescript(补索引)
+        c.commit()
+    finally:
+        c.close()
+
+
+def 初始化库() -> None:
+    确保结构()
+    c = 连接()
     c.execute("DELETE FROM 空桩")
     c.executemany("INSERT INTO 空桩(名, 状态) VALUES (?, ?)", [(s, "空桩") for s in STUBS])
     c.commit()

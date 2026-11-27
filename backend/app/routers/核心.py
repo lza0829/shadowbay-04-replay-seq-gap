@@ -1,4 +1,5 @@
 import json
+import sqlite3
 import uuid
 from pathlib import Path
 
@@ -6,9 +7,18 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
 from app.db import 连接, 预置目录
-from app.seed import 现在
+from app.seed import 现在, 确保结构
+from app.modules.补投序缺口 import (
+    router as 缺口路由,
+    分配序,
+    重连补投引擎,
+    扫描 as 缺口扫描,
+)
+
+确保结构()
 
 api = APIRouter()
+api.include_router(缺口路由)
 
 
 def 行(r):
@@ -38,6 +48,12 @@ def 总览():
         "积压补投": c.execute("SELECT COUNT(*) n FROM 补投条 WHERE 状态='积压'").fetchone()["n"],
         "凭证轮次": c.execute("SELECT COUNT(*) n FROM 凭证轮").fetchone()["n"],
         "空桩": c.execute("SELECT COUNT(*) n FROM 空桩").fetchone()["n"],
+        "缺口未处置": c.execute(
+            "SELECT COUNT(*) n FROM 缺口账 WHERE 状态 IN ('未处置','阻塞中')"
+        ).fetchone()["n"],
+        "阻塞设备": c.execute(
+            "SELECT COUNT(*) n FROM 序水位 WHERE 阻塞态='阻塞中'"
+        ).fetchone()["n"],
     }
     c.close()
     return out
@@ -158,12 +174,88 @@ def 写上报(body: 上报入):
     return {"ok": True, "对齐态": 对齐, "上报版": 版}
 
 
+def _指令过滤(设备键, 序):
+    where = []
+    args: list = []
+    if 设备键:
+        where.append("z.设备键=?")
+        args.append(设备键)
+    if 序 is not None:
+        # 序既可能冗余在 指令廊.序，也可能只在补投条上（兼容历史数据）。
+        where.append("(z.序=? OR q.序=?)")
+        args.extend([序, 序])
+    wsql = (" WHERE " + " AND ".join(where)) if where else ""
+    return wsql, args
+
+
 @api.get("/指令廊")
-def 列指令():
+def 列指令(
+    设备键: str | None = None,
+    序: int | None = None,
+    seq: int | None = None,
+    limit: int = 100,
+    offset: int = 0,
+):
+    序 = 序 if 序 is not None else seq
+    limit = max(1, min(int(limit or 100), 500))
+    offset = max(0, int(offset or 0))
+    wsql, args = _指令过滤(设备键, 序)
     c = 连接()
-    rows = [行(r) for r in c.execute("SELECT * FROM 指令廊 ORDER BY 下发时 DESC LIMIT 100").fetchall()]
+    rows = [
+        行(r)
+        for r in c.execute(
+            "SELECT DISTINCT z.* FROM 指令廊 z "
+            "LEFT JOIN 补投条 q ON q.令号=z.令号"
+            + wsql
+            + " ORDER BY z.下发时 DESC, z.令号 DESC LIMIT ? OFFSET ?",
+            args + [limit, offset],
+        ).fetchall()
+    ]
     c.close()
     return rows
+
+
+@api.get("/指令廊/分页")
+def 指令分页(
+    页: int = 1,
+    页大小: int = 15,
+    设备键: str | None = None,
+    序: int | None = None,
+    seq: int | None = None,
+):
+    序 = 序 if 序 is not None else seq
+    页 = max(1, int(页 or 1))
+    页大小 = max(1, min(int(页大小 or 15), 100))
+    offset = (页 - 1) * 页大小
+    wsql, args = _指令过滤(设备键, 序)
+    c = 连接()
+    总数 = c.execute(
+        "SELECT COUNT(*) n FROM (SELECT DISTINCT z.令号 FROM 指令廊 z "
+        "LEFT JOIN 补投条 q ON q.令号=z.令号" + wsql + ")",
+        args,
+    ).fetchone()["n"]
+    rows = [
+        行(r)
+        for r in c.execute(
+            "SELECT DISTINCT z.* FROM 指令廊 z "
+            "LEFT JOIN 补投条 q ON q.令号=z.令号"
+            + wsql
+            + " ORDER BY z.下发时 DESC, z.令号 DESC LIMIT ? OFFSET ?",
+            args + [页大小, offset],
+        ).fetchall()
+    ]
+    c.close()
+    import math
+
+    return {
+        "行": rows,
+        "总数": 总数,
+        "页": 页,
+        "页大小": 页大小,
+        "总页数": max(1, math.ceil(总数 / 页大小)),
+        "序过滤": 序,
+        "设备过滤": 设备键,
+    }
 
 
 class 指令入(BaseModel):
@@ -203,23 +295,29 @@ def 下发指令(body: 指令入):
         return {"令号": 令号, "状态": "拒令", "说明": "凭证指纹与在册不符"}
 
     if 设备["在线"] == "离线":
-        c.execute(
-            "INSERT INTO 指令廊(令号,设备键,动作,载荷,状态,凭证指纹,下发时,说明) "
-            "VALUES(?,?,?,?,'在途',?,?,'离线积压')",
-            (令号, body.设备键, body.动作, json.dumps(body.载荷, ensure_ascii=False), 指纹, ts),
-        )
-        序 = c.execute(
-            "SELECT COALESCE(MAX(序),0)+1 n FROM 补投条 WHERE 设备键=? AND 状态='积压'",
-            (body.设备键,),
-        ).fetchone()["n"]
-        条号 = "Q-" + uuid.uuid4().hex[:10]
-        c.execute(
-            "INSERT INTO 补投条(条号,设备键,令号,序,状态,入条时) VALUES(?,?,?,?,'积压',?)",
-            (条号, body.设备键, 令号, 序, ts),
-        )
-        c.commit()
+        # 序由序水位单调分配，与指令廊/补投条在同一事务同票提交；
+        # 唯一索引兜底禁止同一序双令（分配语句先拿写锁，避免并发重号）。
+        try:
+            序 = 分配序(c, body.设备键, ts)
+            c.execute(
+                "INSERT INTO 指令廊(令号,设备键,动作,载荷,状态,凭证指纹,下发时,说明,序) "
+                "VALUES(?,?,?,?,'在途',?,?,'离线积压',?)",
+                (令号, body.设备键, body.动作, json.dumps(body.载荷, ensure_ascii=False), 指纹, ts, 序),
+            )
+            条号 = "Q-" + uuid.uuid4().hex[:10]
+            c.execute(
+                "INSERT INTO 补投条(条号,设备键,令号,序,状态,入条时) VALUES(?,?,?,?,'积压',?)",
+                (条号, body.设备键, 令号, 序, ts),
+            )
+            c.commit()
+        except sqlite3.IntegrityError as e:
+            c.rollback()
+            c.close()
+            raise HTTPException(status_code=409, detail={
+                "失败闭": True, "原因": "补投序唯一约束冲突，禁止同一序双令", "细节": str(e),
+            })
         c.close()
-        return {"令号": 令号, "状态": "在途", "说明": "离线积压", "条号": 条号}
+        return {"令号": 令号, "状态": "在途", "说明": "离线积压", "条号": 条号, "序": 序}
 
     c.execute(
         "INSERT INTO 指令廊(令号,设备键,动作,载荷,状态,凭证指纹,下发时,闭环时,说明) "
@@ -258,31 +356,8 @@ def 断线(body: 断线入):
 
 @api.post("/设备册/重连补投")
 def 重连补投(body: 断线入):
-    c = 连接()
-    设备 = c.execute("SELECT * FROM 设备册 WHERE 设备键=?", (body.设备键,)).fetchone()
-    if not 设备:
-        c.close()
-        raise HTTPException(400, "设备不在册")
-    ts = 现在()
-    c.execute("UPDATE 设备册 SET 在线='在线', 更新时=? WHERE 设备键=?", (ts, body.设备键))
-    条们 = c.execute(
-        "SELECT * FROM 补投条 WHERE 设备键=? AND 状态='积压' ORDER BY 序",
-        (body.设备键,),
-    ).fetchall()
-    完成 = []
-    for 条 in 条们:
-        c.execute(
-            "UPDATE 补投条 SET 状态='已补', 补投时=? WHERE 条号=?",
-            (ts, 条["条号"]),
-        )
-        c.execute(
-            "UPDATE 指令廊 SET 状态='送达', 闭环时=?, 说明='重连补投' WHERE 令号=? AND 状态='在途'",
-            (ts, 条["令号"]),
-        )
-        完成.append(条["令号"])
-    c.commit()
-    c.close()
-    return {"ok": True, "补投数": len(完成), "令号": 完成}
+    # 缺口感知 + 并发失败闭引擎：阻塞口径下见缺口即停，跳出口径下落隔离账后续投。
+    return 重连补投引擎(body.设备键)
 
 
 @api.get("/凭证轮")
@@ -341,6 +416,9 @@ def 对影验(设备键: str | None = None):
         积压 = c.execute(
             "SELECT COUNT(*) n FROM 补投条 WHERE 设备键=? AND 状态='积压'", (键,)
         ).fetchone()["n"]
+        缺口态 = 缺口扫描(c, 键)
+        开口缺口 = 缺口态["未处置缺口序列"]
+        全部缺口 = 缺口态["物理缺口序列"]
         最近轮 = c.execute(
             "SELECT * FROM 凭证轮 WHERE 设备键=? ORDER BY 生效时 DESC LIMIT 1", (键,)
         ).fetchone()
@@ -355,11 +433,23 @@ def 对影验(设备键: str | None = None):
         if 积压 > 0:
             ok = False
             说明.append(f"仍有{积压}条积压")
+        if 开口缺口:
+            ok = False
+            说明.append(
+                f"补投序缺口{开口缺口}阻塞中：期望下一序={缺口态['期望下一序']}，"
+                "更大序令保持积压/未送达，须空洞令出现或人工补洞"
+            )
+        elif 全部缺口:
+            ok = False
+            说明.append(
+                f"补投序空洞{全部缺口}已记缺口隔离账并跳过续投，"
+                "空洞令未补、不得视为已送达，须补洞核销"
+            )
         if 最近轮 and 最近轮["新指纹"] != d["凭证指纹"]:
             ok = False
             说明.append("凭证轮与在册指纹不一致")
         if ok:
-            说明.append("影子已齐 · 指令无在途积压 · 凭证一致")
+            说明.append("影子已齐 · 指令无在途积压 · 补投序连续 · 凭证一致")
         结果.append(
             {
                 "设备键": 键,
@@ -368,6 +458,9 @@ def 对影验(设备键: str | None = None):
                 "对齐态": 影["对齐态"] if 影 else "无",
                 "在线": d["在线"],
                 "凭证指纹": d["凭证指纹"],
+                "缺口序列表": 开口缺口,
+                "全部缺口序列表": 全部缺口,
+                "期望下一序": 缺口态["期望下一序"],
                 "说明": "；".join(说明),
             }
         )
